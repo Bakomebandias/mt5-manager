@@ -1,50 +1,16 @@
-from fastapi import FastAPI, HTTPException, Depends
-from contextlib import asynccontextmanager
-from sqlalchemy.orm import Session
-from sqlalchemy import create_engine
-from sqlalchemy.orm import sessionmaker
-from .models import AccountMt5, TokenMt5, TradeMt5 
-from .database import Base
+from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel
-from typing import Optional, List
+import MetaTrader5 as mt5
+from typing import Dict
 import uuid
-import os
 
-POSTGRES_USER = os.getenv("POSTGRES_USER", "postgres")
-POSTGRES_PASSWORD = os.getenv("POSTGRES_PASSWORD", "yourpassword")
-POSTGRES_DB = os.getenv("POSTGRES_DB", "mt5db")
-POSTGRES_HOST = os.getenv("POSTGRES_HOST", "localhost")
-POSTGRES_PORT = os.getenv("POSTGRES_PORT", "5432")
-DATABASE_URL = f"postgresql://{POSTGRES_USER}:{POSTGRES_PASSWORD}@{POSTGRES_HOST}:{POSTGRES_PORT}/{POSTGRES_DB}"
+app = FastAPI()
 
-engine = create_engine(DATABASE_URL)
-SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
-
-@asynccontextmanager
-async def lifespan(app: FastAPI):
-    Base.metadata.create_all(bind=engine)
-    yield
-
-app = FastAPI(lifespan=lifespan)
-
-def get_db():
-    db = SessionLocal()
-    try:
-        yield db
-    finally:
-        db.close()
-
-class AccountCreate(BaseModel):
+class MT5Account(BaseModel):
     login: int
     password: str
     server: str
     account_type: str
-    strategy_id: Optional[str] = None
-
-class AccountSchema(AccountCreate):
-    id: int
-    class Config:
-        orm_mode = True
 
 class LoginResponse(BaseModel):
     token: str
@@ -52,85 +18,95 @@ class LoginResponse(BaseModel):
     account_type: str
     status: str
 
-class TradeCreate(BaseModel):
-    strategy_id: str
-    symbol: str
-    type: str
-    volume: float
-    price: float
+connected_accounts: Dict[str, MT5Account] = {}
+account_tokens: Dict[str, str] = {}
 
-class TradeSchema(TradeCreate):
-    trade_id: str
-    provider_login: int
-    class Config:
-        orm_mode = True
+@app.get("/ping")
+def ping():
+    return {"status": "ok"}
 
-
-@app.post("/accounts/login", response_model=LoginResponse)
-def login_account(acc: AccountCreate, db: Session = Depends(get_db)):
-    db_acc = db.query(AccountMt5).filter(AccountMt5.login == acc.login).first()
-    if not db_acc:
-        db_acc = AccountMt5(**acc.dict())
-        db.add(db_acc)
-        db.commit()
-        db.refresh(db_acc)
+@app.post("/mt5/login", response_model=LoginResponse)
+def mt5_login(account: MT5Account):
+    if not mt5.initialize():
+        raise HTTPException(status_code=500, detail="MT5 initialization failed")
+    authorized = mt5.login(account.login, account.password, account.server)
+    if not authorized:
+        mt5.shutdown()
+        raise HTTPException(status_code=401, detail="Login failed")
     token = str(uuid.uuid4())
-    db_token = TokenMt5(token=token, account_id=db_acc.id)
-    db.add(db_token)
-    db.commit()
+    account_tokens[token] = str(account.login)
+    connected_accounts[str(account.login)] = account
+
+    # --- Printing MetaTrader5 login info in required format ---
+    print("\nMetaTrader5 package author:  MetaQuotes Software Corp.")
+    print(f"MetaTrader5 package version:  {mt5.version()}")
+    print(mt5.version())
+    print()
+    print(f"connected to account #{account.login}\n")
+    account_info = mt5.account_info()
+    if account_info:
+        print(f"AccountInfo(login={account_info.login}, trade_mode={account_info.trade_mode}, leverage={account_info.leverage}, limit_orders={account_info.limit_orders}, margin_so_mode={account_info.margin_so_mode}, ...)")
+        print("account properties:")
+        for field in account_info._asdict():
+            print(f"   {field}={getattr(account_info, field)}")
+        print()
+    else:
+        print("Could not retrieve account info.")
+
     return LoginResponse(
         token=token,
-        account_id=db_acc.id,
-        account_type=db_acc.account_type,
+        account_id=account.login,
+        account_type=account.account_type,
         status="connected"
     )
 
-@app.get("/accounts/{account_id}", response_model=AccountSchema)
-def get_account(account_id: int, db: Session = Depends(get_db)):
-    account = db.query(AccountMt5).filter(AccountMt5.id == account_id).first()
-    if not account:
-        raise HTTPException(status_code=404, detail="Account not found")
-    return account
+@app.post("/mt5/logout/{token}")
+def mt5_logout(token: str):
+    if token not in account_tokens:
+        raise HTTPException(status_code=404, detail="Token not found")
+    account_id = account_tokens[token]
+    mt5.shutdown()
+    del account_tokens[token]
+    if account_id in connected_accounts:
+        del connected_accounts[account_id]
+    return {"detail": "Logged out successfully"}
 
-@app.post("/accounts/logout")
-def logout(token: str, db: Session = Depends(get_db)):
-    db_token = db.query(TokenMt5).filter(TokenMt5.token == token).first()
-    if db_token:
-        db.delete(db_token)
-        db.commit()
-        return {"detail": "Logged out successfully"}
-    raise HTTPException(status_code=401, detail="Invalid token")
-
-@app.post("/trades/", response_model=TradeSchema)
-def create_trade(trade: TradeCreate, token: str, db: Session = Depends(get_db)):
-    db_token = db.query(TokenMt5).filter(TokenMt5.token == token).first()
-    if not db_token:
+@app.get("/mt5/account_info/{token}")
+def get_account_info(token: str):
+    if token not in account_tokens:
         raise HTTPException(status_code=401, detail="Invalid token")
-    provider_account = db.query(AccountMt5).filter(AccountMt5.id == db_token.account_id).first()
-    if not provider_account or provider_account.account_type != "provider":
-        raise HTTPException(status_code=403, detail="Only providers can initiate trades")
-    db_trade = TradeMt5(
-        trade_id=str(uuid.uuid4()),
-        strategy_id=trade.strategy_id,
-        symbol=trade.symbol,
-        type=trade.type,
-        volume=trade.volume,
-        price=trade.price,
-        provider_login=provider_account.login
-    )
-    db.add(db_trade)
-    db.commit()
-    db.refresh(db_trade)
-    copied_clients = [
-        acc.login for acc in db.query(AccountMt5)
-        .filter(AccountMt5.account_type == "client", AccountMt5.strategy_id == trade.strategy_id)
-        .all()
-    ]
-    return db_trade
+    account_info = mt5.account_info()
+    if account_info is None:
+        raise HTTPException(status_code=500, detail="Failed to get account info")
+    account_id = account_tokens[token]
+    account_type = connected_accounts[account_id].account_type if account_id in connected_accounts else None
+    return {
+        "login": account_info.login,
+        "balance": account_info.balance,
+        "equity": account_info.equity,
+        "margin": account_info.margin,
+        "free_margin": account_info.margin_free,
+        "account_type": account_type
+    }
 
-@app.get("/trades", response_model=List[TradeSchema])
-def get_trades(db: Session = Depends(get_db)):
-    trades = db.query(TradeMt5).all()
-    return trades
+@app.get("/mt5/positions/{token}")
+def get_positions(token: str):
+    if token not in account_tokens:
+        raise HTTPException(status_code=401, detail="Invalid token")
+    positions = mt5.positions_get()
+    if positions is None:
+        return {"positions": []}
+    return {"positions": [dict(pos._asdict()) for pos in positions]}
 
+@app.get("/mt5/orders/{token}")
+def get_orders(token: str):
+    if token not in account_tokens:
+        raise HTTPException(status_code=401, detail="Invalid token")
+    orders = mt5.orders_get()
+    if orders is None:
+        return {"orders": []}
+    return {"orders": [dict(order._asdict()) for order in orders]}
 
+if __name__ == "__main__":
+    import uvicorn
+    uvicorn.run(app, host="0.0.0.0", port=8000)

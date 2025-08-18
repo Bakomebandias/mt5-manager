@@ -1,4 +1,5 @@
 #!/bin/bash
+# Start headless X server (for Wine GUI stuff, even if not visible)
 Xvfb :1 -screen 0 1024x768x16 &
 sleep 4
 wine "C:\\Program Files\\MetaTrader 5\\terminal64.exe" &
