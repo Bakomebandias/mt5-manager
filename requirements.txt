@@ -1,0 +1,9 @@
+fastapi
+pydantic
+typing
+uuid
+uvicorn
+sqlalchemy[asyncio]
+psycopg2-binary
+asyncpg
+MetaTrader5
