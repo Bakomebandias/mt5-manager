@@ -12,8 +12,9 @@ ENV WINEPREFIX=/wineprefix
 RUN wineboot --init
 
 WORKDIR /opt/winpy
-RUN wget -O Winpython64-3.11.8.0dot.exe "https://github.com/winpython/winpython/releases/download/5.3.20240516/Winpython64-3.11.8.0dot.exe"
+RUN wget -O Winpython64-3.11.8.0dot.exe "https://github.com/winpython/winpython/releases/download/5.3.20240420/Winpython64-3.11.8.0dot.exe"
 RUN wine Winpython64-3.11.8.0dot.exe /VERYSILENT
+
 
 WORKDIR /opt/mt5
 RUN wget -O mt5setup.exe "https://download.mql5.com/cdn/web/metaquotes.software.corp/mt5/mt5setup.exe"
